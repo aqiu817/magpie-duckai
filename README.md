@@ -80,4 +80,4 @@ npm run probe:models    # 模型目录
 
 ## License
 
-MIT
+Apache-2.0
