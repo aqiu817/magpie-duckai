@@ -1,0 +1,208 @@
+// magpie-duckai: curl_cffi 子进程传输层（2026-12-02 风控实锤的最终配方）
+// duck.ai /duckchat/v1/chat 校验 TLS/H2 指纹：Bun/Node fetch 全部 418 ERR_BN_LIMIT，
+// 唯一稳定通道 = Chrome 型指纹（python curl_cffi impersonate=chrome136）。
+// 架构：插件进程（Bun）持有 ChallengeManager 求挑战；HTTP 字节流走本模块的持久
+// python worker（bin/transport.py），stdin JSON 行进、stdout 元数据行 + 原始 SSE 字节流出。
+// 关键不变量：stdout 是连续字节流，meta 行与响应体可能同 chunk 到达——必须保留
+// leftover（教训：初版 readLine 丢同 chunk 余量，~50% 响应被静默吞掉）。
+// maxConcurrency=1（package.json 已声明），worker 串行处理，不并发占用。
+import { spawn } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import path from "node:path"
+
+const TRANSPORT_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "transport.py")
+
+// python 解释器探测顺序（Windows 先 python 再 py；类 unix 两者一致）
+function pythonCandidates() {
+  if (process.platform === "win32") return [["python"], ["py", "-3"], ["python3"]]
+  return [["python3"], ["python"]]
+}
+
+let worker = null // { proc, channel } — 惰性创建，死亡后重建
+
+// stdout 连续字节流的单消费者 channel：read() 返回当前全部缓冲（或 EOF null）。
+// 同一时刻只有一个请求在读（串行队列），因此一个缓冲区就够。
+function createChannel(stdout) {
+  let buf = Buffer.alloc(0)
+  let ended = false
+  let error = null
+  let pending = null // { resolve } — 最多一个等待者
+  const flush = () => {
+    if (!pending) return
+    if (buf.length > 0 || ended || error) {
+      const resolve = pending.resolve
+      pending = null
+      resolve()
+    }
+  }
+  stdout.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk])
+    flush()
+  })
+  stdout.on("end", () => {
+    ended = true
+    flush()
+  })
+  stdout.on("error", (err) => {
+    error = err
+    flush()
+  })
+  return {
+    // 返回 {bytes: Buffer|null}：null = EOF/错误终止
+    async read() {
+      if (buf.length === 0 && !ended && !error) {
+        await new Promise((resolve) => {
+          pending = { resolve }
+        })
+      }
+      if (buf.length > 0) {
+        const out = buf
+        buf = Buffer.alloc(0)
+        return { bytes: out }
+      }
+      return null // EOF 或 error
+    },
+    get failure() {
+      return error
+    },
+  }
+}
+
+function spawnWorker() {
+  let lastError = null
+  for (const argv of pythonCandidates()) {
+    try {
+      const proc = spawn(argv[0], [...argv.slice(1), "-u", TRANSPORT_SCRIPT], {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      })
+      proc.on("error", () => {
+        if (worker?.proc === proc) worker = null
+      })
+      proc.stderr.resume() // 丢弃诊断输出，避免塞满管道
+      const channel = createChannel(proc.stdout)
+      return { proc, channel }
+    } catch (error) {
+      lastError = error
+    }
+  }
+  throw new Error(
+    `找不到可用的 python 解释器（试过：${pythonCandidates().map((a) => a.join(" ")).join("、")}）。` +
+      `duck.ai 传输层需要 python3 + curl_cffi（pip install curl_cffi）。${lastError ? `最后错误：${lastError.message}` : ""}`,
+  )
+}
+
+function getWorker() {
+  if (!worker || worker.proc.exitCode !== null || worker.proc.killed) {
+    worker = spawnWorker()
+  }
+  return worker
+}
+
+// 读到第一个换行为止；返回 { line, leftover }——leftover 是同 chunk 余量，必须续用
+async function readMetaLine(channel) {
+  let buf = Buffer.alloc(0)
+  for (;;) {
+    const nl = buf.indexOf("\n")
+    if (nl >= 0) {
+      return { line: buf.subarray(0, nl).toString("utf8"), leftover: buf.subarray(nl + 1) }
+    }
+    const got = await channel.read()
+    if (!got) {
+      throw new Error(
+        `curl_cffi 传输进程意外退出（检查 python + curl_cffi 是否安装：pip install curl_cffi）${channel.failure ? `：${channel.failure.message}` : ""}`,
+      )
+    }
+    buf = Buffer.concat([buf, got.bytes])
+  }
+}
+
+// 用 worker 串行执行一次 POST，返回 Response 兼容对象。
+// .headers 是真实 Headers（含滚动挑战，lease.commit 需要）；
+// .body 是 ReadableStream（字节流读到 __END_<id>__ 标记为止）。
+async function cffiPost(workerState, { url, headers, body, timeoutMs, impersonate, proxy }) {
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const requestLine =
+    JSON.stringify({ id, url, headers, body, timeout: Math.ceil((timeoutMs || 180_000) / 1000), impersonate, proxy }) + "\n"
+
+  await new Promise((resolve, reject) => {
+    workerState.proc.stdin.write(requestLine, (err) => (err ? reject(err) : resolve()))
+  })
+
+  const { line: metaLine, leftover: streamBuf } = await readMetaLine(workerState.channel)
+  let meta
+  try {
+    meta = JSON.parse(metaLine)
+  } catch {
+    throw new Error(`curl_cffi 传输层元数据行异常：${metaLine.slice(0, 200)}`)
+  }
+  if (meta.error) throw new Error(`curl_cffi 传输失败：${meta.error}`)
+
+  let leftover = Buffer.from(streamBuf) // 可写副本（subarray 共享底层，复制隔离）
+  const endMarker = Buffer.from(`\n__END_${meta.id ?? id}__\n`)
+
+  // pull 模式：从 leftover/channel 逐段喂下游；END 标记前最多扣留 marker.length-1 字节防跨 chunk 撕裂
+  const byteStream = new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        const idx = leftover.indexOf(endMarker)
+        if (idx >= 0) {
+          if (idx > 0) controller.enqueue(new Uint8Array(leftover.subarray(0, idx)))
+          leftover = Buffer.alloc(0)
+          controller.close()
+          return
+        }
+        const hold = Math.max(0, leftover.length - (endMarker.length - 1))
+        if (hold > 0) {
+          controller.enqueue(new Uint8Array(leftover.subarray(0, hold)))
+          leftover = leftover.subarray(hold)
+        }
+        const got = await workerState.channel.read()
+        if (!got) {
+          // worker 退出且无标记：把余量吐给下游后关闭（不吞错——上游可能确实断流）
+          if (leftover.length > 0) {
+            controller.enqueue(new Uint8Array(leftover))
+            leftover = Buffer.alloc(0)
+          }
+          controller.close()
+          return
+        }
+        leftover = Buffer.concat([leftover, got.bytes])
+      }
+    },
+  })
+
+  return {
+    ok: meta.status >= 200 && meta.status < 300,
+    status: meta.status,
+    headers: new Headers(meta.headers || {}),
+    text: async () => {
+      const reader = byteStream.getReader()
+      const chunks = []
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        chunks.push(value)
+      }
+      return Buffer.concat(chunks).toString("utf8")
+    },
+    body: byteStream,
+  }
+}
+
+// 传输层主入口：串行 + 单飞。返回 Response 兼容对象（.ok/.status/.headers/.text/.body）。
+export async function cffiFetch({ url, headers, body, timeoutMs = 180_000, impersonate = "chrome136", proxy }) {
+  const state = getWorker()
+  return cffiPost(state, { url, headers, body, timeoutMs, impersonate, proxy })
+}
+
+// 供探针/测试清理
+export function closeTransport() {
+  if (worker) {
+    try { worker.proc.stdin.end() } catch { /* ignore */ }
+    try { worker.proc.kill() } catch { /* ignore */ }
+    worker = null
+  }
+}
+
+export const TRANSPORT_ARCH = "curl_cffi-subprocess"
